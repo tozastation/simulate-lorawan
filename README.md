@@ -53,6 +53,14 @@
 - 交代頻度を緩やかにすることで平準化に伴う消費電力増加を抑制可能。
 - 一方で GL 交代通知（BLE ダウンリンク）の増加に伴う BLE 衝突・到達率低下が課題として明らかになり、グループ内 BLE 通信タイミング制御が今後の課題となった。
 
+### トポロジ・GL 交代・BLE 衝突のアニメーション可視化
+
+4 時間シミュレーション（平準化あり）の時系列イベントログから生成したトポロジ・衝突アニメーションです。全 GM の同時送信および GL 交代通知（BLE ダウンリンク）の連射により赤 `×`（BLE 衝突・損失）が発生し、時間経過とともに稼働 GL 数が減少する様子が確認できます。
+
+![トポロジ・GL交代・BLE衝突のアニメーション](img/topology_collision.gif)
+
+> ローカル環境では `scripts/animate_topology.py` により、コマ送り・ホバー詳細・衝突フィルタ付きのインタラクティブ HTML 版も生成できます。
+
 ## 関連リポジトリとの関係
 
 ```mermaid
@@ -69,7 +77,9 @@ flowchart LR
 
 | パス | 内容 |
 |---|---|
-| `Vagrantfile`, `scripts/` | Ubuntu + ns-3 実行環境の構築スクリプト |
+| `Vagrantfile`, `scripts/` | 実行環境構築スクリプト（`setup_mac.sh` 等）および可視化生成（`animate_topology.py`） |
+| `img/topology_collision.gif` | トポロジ・GL 交代・BLE 衝突のアニメーション GIF |
+| `docs/code_review_and_refactoring.md` | コード査読で見つかった実装上の課題・単体テスト・改善前後の検証レポート |
 | `garbage_box.ipynb`, `node_vis.ipynb` | 東浦町ゴミステーション座標・ノード配置の可視化 |
 | `group_vis*.ipynb` | 従来方式・単純グループ化・平準化ありの消費電力集計・グラフ生成 |
 | `garbage_box_location.csv`, `grouping.csv` | ゴミステーション座標およびグループ定義データ |
