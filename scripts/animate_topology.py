@@ -234,6 +234,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <option value="200">5.0x</option>
     </select>
   </label>
+  <label style="font-size:12px;color:var(--muted)">背景:
+    <select id="basemap-sel">
+      <option value="aerial" selected>航空写真 (国土地理院)</option>
+      <option value="pale">淡色地図 (国土地理院)</option>
+      <option value="dark">ダーク</option>
+    </select>
+  </label>
   <label style="font-size:12px;color:var(--muted)">
     <input type="checkbox" id="only-drops" /> 衝突フレームのみ表示
   </label>
@@ -249,7 +256,29 @@ const slider = document.getElementById('slider');
 const logList = document.getElementById('log-list');
 const btnPlay = document.getElementById('btn-play');
 const speedSel = document.getElementById('speed');
+const basemapSel = document.getElementById('basemap-sel');
 const onlyDropsChk = document.getElementById('only-drops');
+
+// Web Mercator projection helpers for exact alignment with GSI map tiles
+function lonToMercX(lon) { return (lon + 180.0) / 360.0; }
+function latToMercY(lat) {
+  const rad = lat * Math.PI / 180.0;
+  return (1.0 - Math.log(Math.tan(rad) + 1.0 / Math.cos(rad)) / Math.PI) / 2.0;
+}
+
+const tileCache = {};
+function getTileImg(mode, z, x, y) {
+  const key = `${mode}/${z}/${x}/${y}`;
+  if (tileCache[key]) return tileCache[key];
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  const ext = mode === 'aerial' ? 'jpg' : 'png';
+  const layer = mode === 'aerial' ? 'seamlessphoto' : 'pale';
+  img.src = `https://cyberjapandata.gsi.go.jp/xyz/${layer}/${z}/${x}/${y}.${ext}`;
+  img.onload = () => draw();
+  tileCache[key] = img;
+  return img;
+}
 
 let frameIdx = 0;
 let playing = false;
@@ -280,21 +309,77 @@ const stateSnapshots = [];
 
 slider.max = Math.max(0, DATA.frames.length - 1);
 
-// Coordinate projection (fit all nodes + gateway nicely)
+// Coordinate projection in Web Mercator (preserves true aspect ratio & aligns with GSI tiles)
 const allPts = [...DATA.nodes, DATA.gateway];
-const minLat = Math.min(...allPts.map(p => p.lat));
-const maxLat = Math.max(...allPts.map(p => p.lat));
-const minLon = Math.min(...allPts.map(p => p.lon));
-const maxLon = Math.max(...allPts.map(p => p.lon));
+const mercXs = allPts.map(p => lonToMercX(p.lon));
+const mercYs = allPts.map(p => latToMercY(p.lat));
+const minMX = Math.min(...mercXs);
+const maxMX = Math.max(...mercXs);
+const minMY = Math.min(...mercYs);
+const maxMY = Math.max(...mercYs);
+
+function getViewport() {
+  const pad = 56;
+  const w = Math.max(cv.clientWidth - pad * 2, 100);
+  const h = Math.max(cv.clientHeight - pad * 2, 100);
+  const spanX = Math.max(maxMX - minMX, 1e-6);
+  const spanY = Math.max(maxMY - minMY, 1e-6);
+  const scale = Math.min(w / spanX, h / spanY);
+  const cx = (minMX + maxMX) / 2;
+  const cy = (minMY + maxMY) / 2;
+  return { scale, cx, cy, cw: cv.clientWidth, ch: cv.clientHeight };
+}
 
 function project(lat, lon) {
-  const pad = 64;
-  const w = cv.clientWidth - pad * 2;
-  const h = cv.clientHeight - pad * 2;
-  const x = pad + ((lon - minLon) / Math.max(maxLon - minLon, 1e-6)) * w;
-  const y = pad + (1 - (lat - minLat) / Math.max(maxLat - minLat, 1e-6)) * h;
+  const vp = getViewport();
+  const x = vp.cw / 2 + (lonToMercX(lon) - vp.cx) * vp.scale;
+  const y = vp.ch / 2 + (latToMercY(lat) - vp.cy) * vp.scale;
   return { x, y };
 }
+
+function drawBasemap() {
+  const mode = basemapSel.value;
+  const vp = getViewport();
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, vp.cw, vp.ch);
+  if (mode === 'dark') return;
+
+  const z = Math.max(12, Math.min(17, Math.round(Math.log2(vp.scale / 256))));
+  const n = Math.pow(2, z);
+  const leftMX = vp.cx - (vp.cw / 2) / vp.scale;
+  const rightMX = vp.cx + (vp.cw / 2) / vp.scale;
+  const topMY = vp.cy - (vp.ch / 2) / vp.scale;
+  const bottomMY = vp.cy + (vp.ch / 2) / vp.scale;
+
+  const x0 = Math.max(0, Math.floor(leftMX * n));
+  const x1 = Math.min(n - 1, Math.floor(rightMX * n));
+  const y0 = Math.max(0, Math.floor(topMY * n));
+  const y1 = Math.min(n - 1, Math.floor(bottomMY * n));
+
+  for (let tx = x0; tx <= x1; tx++) {
+    for (let ty = y0; ty <= y1; ty++) {
+      const img = getTileImg(mode, z, tx, ty);
+      if (img.complete && img.naturalWidth > 0) {
+        const px = vp.cw / 2 + (tx / n - vp.cx) * vp.scale;
+        const py = vp.ch / 2 + (ty / n - vp.cy) * vp.scale;
+        const pw = (1 / n) * vp.scale;
+        ctx.drawImage(img, px, py, pw + 0.5, pw + 0.5);
+      }
+    }
+  }
+  // Subtle dark scrim so wireless links and markers stand out over aerial imagery
+  ctx.fillStyle = mode === 'aerial' ? 'rgba(15, 23, 42, 0.32)' : 'rgba(15, 23, 42, 0.14)';
+  ctx.fillRect(0, 0, vp.cw, vp.ch);
+
+  ctx.save();
+  ctx.font = '11px -apple-system, sans-serif';
+  ctx.fillStyle = 'rgba(241, 245, 249, 0.85)';
+  ctx.textAlign = 'right';
+  const credit = mode === 'aerial' ? '出典：国土地理院（シームレス空中写真）' : '出典：国土地理院（淡色地図）';
+  ctx.fillText(credit, vp.cw - 10, vp.ch - 10);
+  ctx.restore();
+}
+basemapSel.addEventListener('change', () => draw());
 
 function resize() {
   const dpr = window.devicePixelRatio || 1;
@@ -370,7 +455,7 @@ function drawArrow(p1, p2, color, phase, dashed = false, curved = false) {
 }
 
 function draw() {
-  ctx.clearRect(0, 0, cv.clientWidth, cv.clientHeight);
+  drawBasemap();
   const snap = stateSnapshots[frameIdx + 1] || stateSnapshots[0];
   const fr = DATA.frames[frameIdx];
 
@@ -546,17 +631,102 @@ requestAnimationFrame(loop);
 """
 
 
-def render_gif(data: dict, gif_path: str, fps: int = 2) -> None:
+def _lon_to_merc_x(lon: float) -> float:
+    return (lon + 180.0) / 360.0
+
+
+def _lat_to_merc_y(lat: float) -> float:
+    rad = math.radians(lat)
+    return (1.0 - math.asinh(math.tan(rad)) / math.pi) / 2.0
+
+
+def fetch_gsi_basemap(
+    xlim: tuple[float, float],
+    ylim: tuple[float, float],
+    basemap: str = "aerial",
+    target_px: int = 1000,
+) -> tuple | None:
+    """Fetch and stitch GSI map tiles (seamlessphoto or pale) in Web Mercator coordinates.
+
+    Returns (PIL.Image, (left_mx, right_mx, bottom_my, top_my)) where my is inverted
+    for matplotlib's y-up axis (we plot -merc_y so north is up).
+    """
+    import subprocess
+    from PIL import Image
+
+    if basemap not in ("aerial", "pale"):
+        return None
+
+    layer = "seamlessphoto" if basemap == "aerial" else "pale"
+    ext = "jpg" if basemap == "aerial" else "png"
+    span_x = max(xlim[1] - xlim[0], 1e-6)
+    z = max(12, min(17, int(round(math.log2(target_px / (256.0 * span_x))))))
+    n = 2 ** z
+
+    # ylim is (-merc_y_max, -merc_y_min) -> merc_y_min = -ylim[1], merc_y_max = -ylim[0]
+    my_min = -ylim[1]
+    my_max = -ylim[0]
+    x0 = max(0, int(math.floor(xlim[0] * n)))
+    x1 = min(n - 1, int(math.floor(xlim[1] * n)))
+    y0 = max(0, int(math.floor(my_min * n)))
+    y1 = min(n - 1, int(math.floor(my_max * n)))
+
+    cache_dir = os.path.join("/tmp/gsi_tile_cache", layer, str(z))
+    os.makedirs(cache_dir, exist_ok=True)
+
+    stitched = Image.new("RGB", ((x1 - x0 + 1) * 256, (y1 - y0 + 1) * 256), (15, 23, 42))
+    fetched_any = False
+    for tx in range(x0, x1 + 1):
+        for ty in range(y0, y1 + 1):
+            local_path = os.path.join(cache_dir, f"{tx}_{ty}.{ext}")
+            if not os.path.exists(local_path) or os.path.getsize(local_path) == 0:
+                url = f"https://cyberjapandata.gsi.go.jp/xyz/{layer}/{z}/{tx}/{ty}.{ext}"
+                subprocess.run(
+                    ["curl", "-fsSL", "--max-time", "15", "-o", local_path, url],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+                try:
+                    tile_img = Image.open(local_path).convert("RGB")
+                    stitched.paste(tile_img, ((tx - x0) * 256, (ty - y0) * 256))
+                    fetched_any = True
+                except Exception:
+                    pass
+
+    if not fetched_any:
+        return None
+
+    # Darken slightly so wireless links/markers pop cleanly on top of aerial imagery
+    if basemap == "aerial":
+        overlay = Image.new("RGB", stitched.size, (15, 23, 42))
+        stitched = Image.blend(stitched, overlay, alpha=0.30)
+    else:
+        overlay = Image.new("RGB", stitched.size, (15, 23, 42))
+        stitched = Image.blend(stitched, overlay, alpha=0.12)
+
+    extent = (x0 / n, (x1 + 1) / n, -(y1 + 1) / n, -y0 / n)
+    return stitched, extent
+
+
+def render_gif(data: dict, gif_path: str, fps: int = 2, basemap: str = "aerial") -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.patches import FancyArrowPatch, Circle
+    from matplotlib.patches import FancyArrowPatch
     from PIL import Image
     import io
 
     nodes = data["nodes"]
+    # Project coordinates to Web Mercator (x = merc_x, y = -merc_y so North is up)
+    for n in nodes:
+        n["mx"] = _lon_to_merc_x(n["lon"])
+        n["my"] = -_lat_to_merc_y(n["lat"])
     node_by_ble = {n["ble"]: n for n in nodes}
-    gw = data["gateway"]
+    gw = dict(data["gateway"])
+    gw["mx"] = _lon_to_merc_x(gw["lon"])
+    gw["my"] = -_lat_to_merc_y(gw["lat"])
     edges = data["edges"]
     frames = data["frames"]
 
@@ -579,12 +749,25 @@ def render_gif(data: dict, gif_path: str, fps: int = 2) -> None:
                 roles[ev["src"]] = "GM"
         snapshots.append((dict(roles), ok, drop, lora))
 
-    all_lats = [n["lat"] for n in nodes] + [gw["lat"]]
-    all_lons = [n["lon"] for n in nodes] + [gw["lon"]]
-    lat_pad = max((max(all_lats) - min(all_lats)) * 0.14, 0.002)
-    lon_pad = max((max(all_lons) - min(all_lons)) * 0.14, 0.002)
-    xlim = (min(all_lons) - lon_pad, max(all_lons) + lon_pad)
-    ylim = (min(all_lats) - lat_pad, max(all_lats) + lat_pad)
+    all_mx = [n["mx"] for n in nodes] + [gw["mx"]]
+    all_my = [n["my"] for n in nodes] + [gw["my"]]
+    span_x = max(max(all_mx) - min(all_mx), 1e-6)
+    span_y = max(max(all_my) - min(all_my), 1e-6)
+    cx = (min(all_mx) + max(all_mx)) / 2.0
+    cy = (min(all_my) + max(all_my)) / 2.0
+
+    # Match figure aspect ratio (8.0 x 5.2 -> ~1.54) in Web Mercator so aerial tiles are undistorted
+    target_aspect = 1.55
+    half_x = span_x * 0.65
+    half_y = span_y * 0.65
+    if half_x / half_y < target_aspect:
+        half_x = half_y * target_aspect
+    else:
+        half_y = half_x / target_aspect
+    xlim = (cx - half_x, cx + half_x)
+    ylim = (cy - half_y, cy + half_y)
+
+    basemap_result = fetch_gsi_basemap(xlim, ylim, basemap=basemap)
 
     pil_frames = []
     for idx, fr in enumerate(frames):
@@ -594,8 +777,12 @@ def render_gif(data: dict, gif_path: str, fps: int = 2) -> None:
         fig, ax = plt.subplots(figsize=(8.0, 5.2), dpi=110)
         fig.patch.set_facecolor("#0f172a")
         ax.set_facecolor("#0f172a")
+        if basemap_result is not None:
+            bg_img, bg_extent = basemap_result
+            ax.imshow(bg_img, extent=bg_extent, aspect="equal", zorder=0)
         ax.set_xlim(*xlim)
         ax.set_ylim(*ylim)
+        ax.set_aspect("equal", adjustable="box")
         ax.set_xticks([])
         ax.set_yticks([])
         for sp in ax.spines.values():
@@ -604,8 +791,8 @@ def render_gif(data: dict, gif_path: str, fps: int = 2) -> None:
         # Topology edges
         for a, b in edges:
             na, nb = node_by_ble[a], node_by_ble[b]
-            ax.plot([na["lon"], nb["lon"]], [na["lat"], nb["lat"]],
-                    color="#94a3b8", alpha=0.22, lw=0.9, zorder=1)
+            ax.plot([na["mx"], nb["mx"]], [na["my"], nb["my"]],
+                    color="#e2e8f0", alpha=0.45, lw=1.0, zorder=1)
 
         # Active events
         for ev in fr["events"]:
@@ -615,45 +802,52 @@ def render_gif(data: dict, gif_path: str, fps: int = 2) -> None:
             et = ev["type"]
             if et == "LORA_TX":
                 arr = FancyArrowPatch(
-                    (src["lon"], src["lat"]), (gw["lon"], gw["lat"]),
-                    connectionstyle="arc3,rad=0.14", color="#c084fc",
-                    arrowstyle="-|>", mutation_scale=10, lw=1.8, alpha=0.9, zorder=3
+                    (src["mx"], src["my"]), (gw["mx"], gw["my"]),
+                    connectionstyle="arc3,rad=0.14", color="#d8b4fe",
+                    arrowstyle="-|>", mutation_scale=10, lw=2.0, alpha=0.92, zorder=3
                 )
                 ax.add_patch(arr)
             elif et == "BLE_GM_TX":
                 dst = node_by_ble.get(ev["dst"])
                 if dst:
-                    ax.annotate("", xy=(dst["lon"], dst["lat"]), xytext=(src["lon"], src["lat"]),
-                                arrowprops=dict(arrowstyle="-|>", color="#38bdf8", lw=1.2, alpha=0.85), zorder=3)
+                    ax.annotate("", xy=(dst["mx"], dst["my"]), xytext=(src["mx"], src["my"]),
+                                arrowprops=dict(arrowstyle="-|>", color="#38bdf8", lw=1.4, alpha=0.9), zorder=3)
             elif et == "BLE_DL_TX":
                 dst = node_by_ble.get(ev["dst"])
                 if dst:
-                    ax.annotate("", xy=(dst["lon"], dst["lat"]), xytext=(src["lon"], src["lat"]),
-                                arrowprops=dict(arrowstyle="-|>", color="#22c55e", lw=1.4, alpha=0.9), zorder=3)
+                    ax.annotate("", xy=(dst["mx"], dst["my"]), xytext=(src["mx"], src["my"]),
+                                arrowprops=dict(arrowstyle="-|>", color="#4ade80", lw=1.6, alpha=0.95), zorder=3)
             elif et.endswith("_DROP"):
                 dst = node_by_ble.get(ev["dst"])
                 if dst:
-                    mx = (src["lon"] + dst["lon"]) / 2
-                    my = (src["lat"] + dst["lat"]) / 2
-                    ax.plot([src["lon"], mx], [src["lat"], my], color="#ef4444", ls="--", lw=1.1, alpha=0.85, zorder=3)
-                    ax.scatter([mx], [my], marker="x", s=45, color="#ef4444", linewidths=1.8, zorder=4)
-                    ax.scatter([mx], [my], marker="o", s=140, facecolors="none", edgecolors="#ef4444", alpha=0.45, lw=1.2, zorder=4)
+                    mx = (src["mx"] + dst["mx"]) / 2
+                    my = (src["my"] + dst["my"]) / 2
+                    ax.plot([src["mx"], mx], [src["my"], my], color="#f87171", ls="--", lw=1.3, alpha=0.9, zorder=3)
+                    ax.scatter([mx], [my], marker="x", s=50, color="#ef4444", linewidths=2.0, zorder=4)
+                    ax.scatter([mx], [my], marker="o", s=150, facecolors="none", edgecolors="#ef4444", alpha=0.6, lw=1.3, zorder=4)
 
         # Gateway
-        ax.scatter([gw["lon"]], [gw["lat"]], marker="D", s=120, color="#a855f7", edgecolors="#f3e8ff", linewidths=1.5, zorder=6)
-        ax.text(gw["lon"], gw["lat"] - (ylim[1] - ylim[0]) * 0.045, "LoRaWAN GW",
-                color="#f3e8ff", fontsize=8.5, fontweight="bold", ha="center", va="top", zorder=7)
+        ax.scatter([gw["mx"]], [gw["my"]], marker="D", s=130, color="#a855f7", edgecolors="#ffffff", linewidths=1.6, zorder=6)
+        ax.text(gw["mx"], gw["my"] - (ylim[1] - ylim[0]) * 0.045, "LoRaWAN GW",
+                color="#ffffff", fontsize=8.5, fontweight="bold", ha="center", va="top", zorder=7,
+                bbox=dict(boxstyle="round,pad=0.2", facecolor="#0f172a", edgecolor="none", alpha=0.72))
 
         # Nodes
         for n in nodes:
             role = snap_roles.get(n["ble"], n["init_role"])
             if role == "GL":
-                ax.scatter([n["lon"]], [n["lat"]], s=200, color="#f59e0b", alpha=0.22, zorder=4)
-                ax.scatter([n["lon"]], [n["lat"]], s=68, color="#f59e0b", edgecolors="#0f172a", lw=1.2, zorder=5)
+                ax.scatter([n["mx"]], [n["my"]], s=210, color="#f59e0b", alpha=0.32, zorder=4)
+                ax.scatter([n["mx"]], [n["my"]], s=72, color="#f59e0b", edgecolors="#ffffff", lw=1.1, zorder=5)
             elif role == "GM":
-                ax.scatter([n["lon"]], [n["lat"]], s=36, color="#38bdf8", edgecolors="#0f172a", lw=0.9, zorder=5)
+                ax.scatter([n["mx"]], [n["my"]], s=40, color="#38bdf8", edgecolors="#0f172a", lw=0.9, zorder=5)
             else:
-                ax.scatter([n["lon"]], [n["lat"]], s=36, color="#94a3b8", edgecolors="#0f172a", lw=0.9, zorder=5)
+                ax.scatter([n["mx"]], [n["my"]], s=40, color="#cbd5e1", edgecolors="#0f172a", lw=0.9, zorder=5)
+
+        if basemap_result is not None:
+            credit = "Map: GSI Seamless Photo (cyberjapandata.gsi.go.jp)" if basemap == "aerial" else "Map: GSI Pale (cyberjapandata.gsi.go.jp)"
+            ax.text(0.99, 0.015, credit, transform=ax.transAxes, color="#f1f5f9", fontsize=6.8,
+                    ha="right", va="bottom", zorder=10,
+                    bbox=dict(boxstyle="round,pad=0.18", facecolor="#0f172a", edgecolor="none", alpha=0.65))
 
         # Title & HUD (English labels to avoid CJK font fallback issues)
         ax.set_title(
@@ -673,12 +867,12 @@ def render_gif(data: dict, gif_path: str, fps: int = 2) -> None:
             Line2D([0], [0], marker="o", color="none", markerfacecolor="#f59e0b", markersize=7, label="GL"),
             Line2D([0], [0], marker="o", color="none", markerfacecolor="#38bdf8", markersize=6, label="GM"),
             Line2D([0], [0], color="#38bdf8", lw=1.5, label="BLE GM->GL"),
-            Line2D([0], [0], color="#22c55e", lw=1.5, label="BLE GL Downlink"),
+            Line2D([0], [0], color="#4ade80", lw=1.6, label="BLE GL Downlink"),
             Line2D([0], [0], color="#ef4444", ls="--", marker="x", lw=1.2, label="BLE Collision"),
-            Line2D([0], [0], color="#c084fc", lw=1.8, label="LoRaWAN TX"),
+            Line2D([0], [0], color="#d8b4fe", lw=2.0, label="LoRaWAN TX"),
         ]
         leg = ax.legend(handles=handles, loc="upper left", frameon=True, fontsize=7.5,
-                        facecolor="#1e293b", edgecolor="#334155", labelcolor="#e2e8f0", ncol=2)
+                        facecolor="#1e293b", edgecolor="#334155", labelcolor="#e2e8f0", ncol=2, framealpha=0.88)
         leg.set_zorder(10)
 
         plt.tight_layout(rect=[0, 0.06, 1, 1])
@@ -706,6 +900,12 @@ def main():
     parser.add_argument("--out", required=True, help="Output HTML file path")
     parser.add_argument("--gif", default="", help="Optional output GIF file path for README embedding")
     parser.add_argument("--fps", type=int, default=2, help="GIF frames per second")
+    parser.add_argument(
+        "--basemap",
+        choices=["aerial", "pale", "dark"],
+        default="aerial",
+        help="GIF background map (aerial: GSI seamlessphoto, pale: GSI pale, dark: solid dark)",
+    )
     args = parser.parse_args()
 
     log_candidates = [
@@ -724,7 +924,7 @@ def main():
         f.write(html)
     print(f"Generated: {args.out}")
     if args.gif:
-        render_gif(data, args.gif, fps=args.fps)
+        render_gif(data, args.gif, fps=args.fps, basemap=args.basemap)
     print("Summary:", json.dumps(data["summary"], ensure_ascii=False))
 
 
