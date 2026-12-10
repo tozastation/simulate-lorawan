@@ -1,0 +1,6 @@
+# macOS / Python / ns-3 local build artifacts
+.DS_Store
+.venv/
+.ipynb_checkpoints/
+ns-3.30.1/
+output/animation/

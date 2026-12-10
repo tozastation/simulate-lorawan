@@ -1,0 +1,13 @@
+[project]
+name = "simulate-lorawan"
+version = "0.1.0"
+description = "LoRaWAN + BLE heterogeneous wireless simulation analysis environment"
+requires-python = ">=3.11"
+dependencies = [
+    "ipykernel>=6.29.0",
+    "jupyterlab>=4.2.0",
+    "matplotlib>=3.9.0",
+    "nbconvert>=7.16.0",
+    "numpy>=2.0.0",
+    "pandas>=2.2.0,<3.0.0",
+]
