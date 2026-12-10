@@ -23,7 +23,13 @@ def find_latest(directory: str, pattern: str) -> str:
     return files[-1]
 
 
-def build_dataset(log_csv: str, events_csv: str, pair_csv: str | None) -> dict:
+def build_dataset(
+    log_csv: str,
+    events_csv: str,
+    pair_csv: str | None,
+    multi_gw: bool = False,
+    frame_bucket_s: float = 0.2,
+) -> dict:
     nodes_df = pd.read_csv(log_csv).sort_values("id")
     ev_df = pd.read_csv(events_csv)
 
@@ -119,16 +125,25 @@ def build_dataset(log_csv: str, events_csv: str, pair_csv: str | None) -> dict:
 
     timeline.sort(key=lambda x: (x["t"], 0 if "TX" in x["type"] else 1))
 
-    # Group events within 0.2s into frames so simultaneous bursts/collisions animate together
+    # Group events into frames (0.2s burst window for small runs, or e.g. 600s round window for large runs)
     frames = []
     for ev in timeline:
-        if not frames or (ev["t"] - frames[-1]["t"] > 0.2):
+        if not frames or (ev["t"] - frames[-1]["t"] > frame_bucket_s):
             frames.append({"t": ev["t"], "events": [ev]})
         else:
             frames[-1]["events"].append(ev)
 
+    gateways = [{"lat": 34.984811, "lon": 136.962978, "label": "GW1 (北部中)"}]
+    if multi_gw:
+        gateways.extend([
+            {"lat": 34.969392, "lon": 136.924615, "label": "GW2"},
+            {"lat": 34.953981, "lon": 136.962864, "label": "GW3"},
+            {"lat": 34.973183, "lon": 136.967018, "label": "GW4"},
+        ])
+
     return {
-        "gateway": {"lat": 34.984811, "lon": 136.962978, "label": "LoRaWAN GW"},
+        "gateway": gateways[0],
+        "gateways": gateways,
         "nodes": nodes,
         "edges": edges,
         "frames": frames,
@@ -724,11 +739,19 @@ def render_gif(data: dict, gif_path: str, fps: int = 2, basemap: str = "aerial")
         n["mx"] = _lon_to_merc_x(n["lon"])
         n["my"] = -_lat_to_merc_y(n["lat"])
     node_by_ble = {n["ble"]: n for n in nodes}
-    gw = dict(data["gateway"])
-    gw["mx"] = _lon_to_merc_x(gw["lon"])
-    gw["my"] = -_lat_to_merc_y(gw["lat"])
+    gateways = [dict(g) for g in data.get("gateways", [data["gateway"]])]
+    for g in gateways:
+        g["mx"] = _lon_to_merc_x(g["lon"])
+        g["my"] = -_lat_to_merc_y(g["lat"])
     edges = data["edges"]
     frames = data["frames"]
+    is_dense = len(nodes) > 100
+
+    def nearest_gw(src_node):
+        return min(
+            gateways,
+            key=lambda g: (src_node["mx"] - g["mx"]) ** 2 + (src_node["my"] - g["my"]) ** 2,
+        )
 
     # Precompute cumulative snapshots
     roles = {n["ble"]: n["init_role"] for n in nodes}
@@ -749,8 +772,8 @@ def render_gif(data: dict, gif_path: str, fps: int = 2, basemap: str = "aerial")
                 roles[ev["src"]] = "GM"
         snapshots.append((dict(roles), ok, drop, lora))
 
-    all_mx = [n["mx"] for n in nodes] + [gw["mx"]]
-    all_my = [n["my"] for n in nodes] + [gw["my"]]
+    all_mx = [n["mx"] for n in nodes] + [g["mx"] for g in gateways]
+    all_my = [n["my"] for n in nodes] + [g["my"] for g in gateways]
     span_x = max(max(all_mx) - min(all_mx), 1e-6)
     span_y = max(max(all_my) - min(all_my), 1e-6)
     cx = (min(all_mx) + max(all_mx)) / 2.0
@@ -801,47 +824,88 @@ def render_gif(data: dict, gif_path: str, fps: int = 2, basemap: str = "aerial")
                 continue
             et = ev["type"]
             if et == "LORA_TX":
-                arr = FancyArrowPatch(
-                    (src["mx"], src["my"]), (gw["mx"], gw["my"]),
-                    connectionstyle="arc3,rad=0.14", color="#d8b4fe",
-                    arrowstyle="-|>", mutation_scale=10, lw=2.0, alpha=0.92, zorder=3
-                )
-                ax.add_patch(arr)
+                target_gw = nearest_gw(src)
+                if is_dense:
+                    ax.plot(
+                        [src["mx"], target_gw["mx"]],
+                        [src["my"], target_gw["my"]],
+                        color="#d8b4fe",
+                        lw=0.65,
+                        alpha=0.28,
+                        zorder=2,
+                    )
+                else:
+                    arr = FancyArrowPatch(
+                        (src["mx"], src["my"]), (target_gw["mx"], target_gw["my"]),
+                        connectionstyle="arc3,rad=0.14", color="#d8b4fe",
+                        arrowstyle="-|>", mutation_scale=10, lw=2.0, alpha=0.92, zorder=3
+                    )
+                    ax.add_patch(arr)
             elif et == "BLE_GM_TX":
                 dst = node_by_ble.get(ev["dst"])
                 if dst:
-                    ax.annotate("", xy=(dst["mx"], dst["my"]), xytext=(src["mx"], src["my"]),
-                                arrowprops=dict(arrowstyle="-|>", color="#38bdf8", lw=1.4, alpha=0.9), zorder=3)
+                    if is_dense:
+                        ax.plot([src["mx"], dst["mx"]], [src["my"], dst["my"]],
+                                color="#38bdf8", lw=0.8, alpha=0.55, zorder=3)
+                    else:
+                        ax.annotate("", xy=(dst["mx"], dst["my"]), xytext=(src["mx"], src["my"]),
+                                    arrowprops=dict(arrowstyle="-|>", color="#38bdf8", lw=1.4, alpha=0.9), zorder=3)
             elif et == "BLE_DL_TX":
                 dst = node_by_ble.get(ev["dst"])
                 if dst:
-                    ax.annotate("", xy=(dst["mx"], dst["my"]), xytext=(src["mx"], src["my"]),
-                                arrowprops=dict(arrowstyle="-|>", color="#4ade80", lw=1.6, alpha=0.95), zorder=3)
+                    if is_dense:
+                        ax.plot([src["mx"], dst["mx"]], [src["my"], dst["my"]],
+                                color="#4ade80", lw=1.0, alpha=0.75, zorder=3)
+                    else:
+                        ax.annotate("", xy=(dst["mx"], dst["my"]), xytext=(src["mx"], src["my"]),
+                                    arrowprops=dict(arrowstyle="-|>", color="#4ade80", lw=1.6, alpha=0.95), zorder=3)
             elif et.endswith("_DROP"):
                 dst = node_by_ble.get(ev["dst"])
                 if dst:
                     mx = (src["mx"] + dst["mx"]) / 2
                     my = (src["my"] + dst["my"]) / 2
-                    ax.plot([src["mx"], mx], [src["my"], my], color="#f87171", ls="--", lw=1.3, alpha=0.9, zorder=3)
-                    ax.scatter([mx], [my], marker="x", s=50, color="#ef4444", linewidths=2.0, zorder=4)
-                    ax.scatter([mx], [my], marker="o", s=150, facecolors="none", edgecolors="#ef4444", alpha=0.6, lw=1.3, zorder=4)
+                    ax.plot([src["mx"], mx], [src["my"], my], color="#f87171", ls="--",
+                            lw=0.9 if is_dense else 1.3, alpha=0.9, zorder=4)
+                    ax.scatter([mx], [my], marker="x", s=26 if is_dense else 50,
+                               color="#ef4444", linewidths=1.5 if is_dense else 2.0, zorder=5)
+                    if not is_dense:
+                        ax.scatter([mx], [my], marker="o", s=150, facecolors="none",
+                                   edgecolors="#ef4444", alpha=0.6, lw=1.3, zorder=4)
 
-        # Gateway
-        ax.scatter([gw["mx"]], [gw["my"]], marker="D", s=130, color="#a855f7", edgecolors="#ffffff", linewidths=1.6, zorder=6)
-        ax.text(gw["mx"], gw["my"] - (ylim[1] - ylim[0]) * 0.045, "LoRaWAN GW",
-                color="#ffffff", fontsize=8.5, fontweight="bold", ha="center", va="top", zorder=7,
-                bbox=dict(boxstyle="round,pad=0.2", facecolor="#0f172a", edgecolor="none", alpha=0.72))
+        # Gateways
+        for gi, g in enumerate(gateways):
+            ax.scatter([g["mx"]], [g["my"]], marker="D", s=110 if is_dense else 130,
+                       color="#a855f7", edgecolors="#ffffff", linewidths=1.5, zorder=7)
+            gw_label = f"GW{gi+1}" if len(gateways) > 1 else "LoRaWAN GW"
+            ax.text(g["mx"], g["my"] - (ylim[1] - ylim[0]) * 0.035, gw_label,
+                    color="#ffffff", fontsize=7.5 if is_dense else 8.5, fontweight="bold",
+                    ha="center", va="top", zorder=8,
+                    bbox=dict(boxstyle="round,pad=0.18", facecolor="#0f172a", edgecolor="none", alpha=0.72))
 
-        # Nodes
+        # Nodes (vectorized scatter for speed when dense)
+        gl_x, gl_y, gm_x, gm_y, lo_x, lo_y = [], [], [], [], [], []
         for n in nodes:
             role = snap_roles.get(n["ble"], n["init_role"])
             if role == "GL":
-                ax.scatter([n["mx"]], [n["my"]], s=210, color="#f59e0b", alpha=0.32, zorder=4)
-                ax.scatter([n["mx"]], [n["my"]], s=72, color="#f59e0b", edgecolors="#ffffff", lw=1.1, zorder=5)
+                gl_x.append(n["mx"])
+                gl_y.append(n["my"])
             elif role == "GM":
-                ax.scatter([n["mx"]], [n["my"]], s=40, color="#38bdf8", edgecolors="#0f172a", lw=0.9, zorder=5)
+                gm_x.append(n["mx"])
+                gm_y.append(n["my"])
             else:
-                ax.scatter([n["mx"]], [n["my"]], s=40, color="#cbd5e1", edgecolors="#0f172a", lw=0.9, zorder=5)
+                lo_x.append(n["mx"])
+                lo_y.append(n["my"])
+
+        if lo_x:
+            ax.scatter(lo_x, lo_y, s=12 if is_dense else 40, color="#cbd5e1",
+                       edgecolors="#0f172a", lw=0.4 if is_dense else 0.9, zorder=5)
+        if gm_x:
+            ax.scatter(gm_x, gm_y, s=12 if is_dense else 40, color="#38bdf8",
+                       edgecolors="#0f172a", lw=0.4 if is_dense else 0.9, zorder=5)
+        if gl_x:
+            ax.scatter(gl_x, gl_y, s=48 if is_dense else 210, color="#f59e0b", alpha=0.30, zorder=5)
+            ax.scatter(gl_x, gl_y, s=22 if is_dense else 72, color="#f59e0b",
+                       edgecolors="#ffffff", lw=0.6 if is_dense else 1.1, zorder=6)
 
         if basemap_result is not None:
             credit = "Map: GSI Seamless Photo (cyberjapandata.gsi.go.jp)" if basemap == "aerial" else "Map: GSI Pale (cyberjapandata.gsi.go.jp)"
@@ -906,6 +970,13 @@ def main():
         default="aerial",
         help="GIF background map (aerial: GSI seamlessphoto, pale: GSI pale, dark: solid dark)",
     )
+    parser.add_argument("--multi-gw", action="store_true", help="Plot all 4 Higashiura gateways")
+    parser.add_argument(
+        "--frame-bucket",
+        type=float,
+        default=0.2,
+        help="Time window in seconds to group events per frame (use e.g. 600 for 901-node jittered runs)",
+    )
     args = parser.parse_args()
 
     log_candidates = [
@@ -917,7 +988,13 @@ def main():
     pair_files = sorted(glob.glob(os.path.join(args.dir, "*_group_pair.csv")), key=os.path.getmtime)
     pair_csv = pair_files[-1] if pair_files else None
 
-    data = build_dataset(log_csv, events_csv, pair_csv)
+    data = build_dataset(
+        log_csv,
+        events_csv,
+        pair_csv,
+        multi_gw=args.multi_gw,
+        frame_bucket_s=args.frame_bucket,
+    )
     html = HTML_TEMPLATE.replace("__DATA_JSON__", json.dumps(data, ensure_ascii=False))
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
