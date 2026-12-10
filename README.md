@@ -27,6 +27,12 @@
 | GL / GM ペイロード | GL: `8 byte × ノード数` / GM: `4 byte`（BLE short addr: 4 byte） |
 | 想定バッテリー | 4100 mAh（屋外 LoRaWAN モジュール想定） |
 
+### パラメータの設定根拠
+
+- **LoRaWAN 物理・電力モデル**：ns-3 の LoRaWAN モジュール（`signetlabdei/lorawan`）付属 `energy-model-example.cc` の標準値を採用（`LogDistancePropagationLossModel` の経路損失指数 `3.76`・基準 `1 m / 7.7 dB`、供給電圧 `3.3 V`、`Tx = 28 mA` / `Rx = 11.2 mA` / `Standby = 1.4 mA` / `Sleep = 1.5 µA`、Class A・EU リージョン）。
+- **送信間隔・配置・バッテリー**：送信間隔（10 分）は SORACOM の技術記事にあるスマートゴミ箱のユースケース、ノード座標は愛知県東浦町オープンデータ、GW 配置はカバレッジ約 5 km 前提の学校座標、バッテリー容量（`4100 mAh`）は Advantech WISE-4610 のスペックを参考値として採用。
+- **BLE モデル・消費電流**：ns-3 標準に BLE モジュールがないため IEEE 802.15.4（`LrWpanNetDevice`）で近距離通信を代用。消費電流は市販 BLE 製品の測定論文（*Electronics* 2018）の `Rx/Tx = 3 mA` を基準にしつつ、ns-3 側の LoRaWAN 実測スケールに合わせて 1/5 に調整した `0.6 mA / packet` を採用。
+
 ## 主な実験結果（DICOMO 2020 論文より）
 
 ### 実験 1・2：従来方式 vs 単純グループ化 vs 平準化つきグループ化（1時間あたり）
